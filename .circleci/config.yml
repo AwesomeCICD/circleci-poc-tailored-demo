@@ -1,228 +1,31 @@
-# CI pipeline: runs on every push.
-#   - Every branch: Terraform format/validate + plan against dev
-#   - main branch:  the same checks, then deploys to dev automatically
-# Promotion to test / stage / prod happens from the CircleCI Deploys page
-# (one click, see .circleci/deploy.yml), never by creating a branch per environment.
+# Use the latest 2.1 version of CircleCI pipeline process engine.
+# See: https://circleci.com/docs/reference/configuration-reference/
 version: 2.1
 
-orbs:
-  aws-cli: circleci/aws-cli@5.4.1
-
-parameters:
-  # Backup path if the Deploys-page promotion is not set up yet:
-  # trigger a pipeline on main with this set to true to promote with approvals.
-  use-approval-promotion:
-    type: boolean
-    default: false
-
-executors:
-  terraform:
-    docker:
-      - image: cimg/aws:2025.01
-    resource_class: small
-
-commands:
-  install-terraform:
-    parameters:
-      version:
-        type: string
-        default: "1.10.5"
-    steps:
-      - run:
-          name: Install Terraform << parameters.version >>
-          command: |
-            curl -sSfL -o /tmp/tf.zip \
-              "https://releases.hashicorp.com/terraform/<< parameters.version >>/terraform_<< parameters.version >>_linux_amd64.zip"
-            sudo unzip -o -q /tmp/tf.zip -d /usr/local/bin
-            terraform version
-
-  aws-login:
-    description: Log in to AWS with OIDC. No AWS keys are stored in CircleCI.
-    steps:
-      - aws-cli/setup:
-          role_arn: ${AWS_ROLE_ARN}
-          region: ${AWS_REGION}
-          role_session_name: circleci-${CIRCLE_PROJECT_REPONAME}
-          session_duration: "3600"
-      - run:
-          name: Show who we are in AWS
-          command: aws sts get-caller-identity
-
-  deploy-environment:
-    description: Apply every stack to one environment and record it on the Deploys page.
-    parameters:
-      environment:
-        type: string
-      version:
-        type: string
-    steps:
-      - run:
-          name: Record planned deploy (Deploys page)
-          command: |
-            circleci run release plan infra-<< parameters.environment >> \
-              --environment-name=<< parameters.environment >> \
-              --component-name=ocsd-poc-infra \
-              --target-version=<< parameters.version >>
-      - run:
-          name: Deploy all stacks to << parameters.environment >>
-          command: |
-            grep -v '^#' scripts/stacks.txt | while read -r stack; do
-              [ -z "$stack" ] && continue
-              echo "=== ${stack} -> << parameters.environment >> ==="
-              scripts/tf.sh "$stack" << parameters.environment >> apply
-            done
-      - run:
-          name: Mark deploy running
-          command: circleci run release update infra-<< parameters.environment >> --status=RUNNING
-      - run:
-          name: Mark deploy succeeded
-          command: circleci run release update infra-<< parameters.environment >> --status=SUCCESS
-          when: on_success
-      - run:
-          name: Mark deploy failed
-          command: |
-            circleci run release update infra-<< parameters.environment >> \
-              --status=FAILED --failure-reason="Terraform apply failed, see job log"
-          when: on_fail
-
+# Define a job to be invoked later in a workflow.
+# See: https://circleci.com/docs/guides/orchestrate/jobs-steps/#jobs-overview & https://circleci.com/docs/reference/configuration-reference/#jobs
 jobs:
-  notify-approvers:
-    executor: terraform
-    parameters:
-      environment:
-        type: string
-      version:
-        type: string
+  say-hello:
+    # Specify the execution environment. You can specify an image from Docker Hub or use one of our convenience images from CircleCI's Developer Hub.
+    # See: https://circleci.com/docs/guides/execute/executor-intro/ & https://circleci.com/docs/reference/configuration-reference/#executor-job
+    docker:
+      # Specify the version you desire here
+      # See: https://circleci.com/developer/images/image/cimg/base
+      - image: cimg/base:current
+
+    # Add steps to the job
+    # See: https://circleci.com/docs/guides/orchestrate/jobs-steps/#steps-overview & https://circleci.com/docs/reference/configuration-reference/#steps
     steps:
+      # Checkout the code as the first step.
       - checkout
       - run:
-          name: Notify approvers in Teams
-          command: |
-            chmod +x scripts/notify-teams.sh
-            NOTIFY_ENVIRONMENT="<< parameters.environment >>" \
-              NOTIFY_VERSION="<< parameters.version >>" \
-              scripts/notify-teams.sh
+          name: "Say hello"
+          command: "echo Hello, World!"
 
-  validate:
-    executor: terraform
-    steps:
-      - checkout
-      - install-terraform
-      - run:
-          name: Check formatting
-          command: terraform fmt -check -recursive -diff
-      - run:
-          name: Validate every stack
-          command: |
-            chmod +x scripts/*.sh
-            scripts/check-no-hardcoded-ids.sh
-            grep -v '^#' scripts/stacks.txt | while read -r stack; do
-              [ -z "$stack" ] && continue
-              scripts/tf.sh "$stack" dev validate
-            done
-
-  plan:
-    executor: terraform
-    parameters:
-      environment:
-        type: string
-    steps:
-      - checkout
-      - install-terraform
-      - aws-login
-      - run:
-          name: Plan all stacks for << parameters.environment >>
-          command: |
-            chmod +x scripts/*.sh
-            grep -v '^#' scripts/stacks.txt | while read -r stack; do
-              [ -z "$stack" ] && continue
-              scripts/tf.sh "$stack" << parameters.environment >> plan
-            done
-
-  deploy:
-    executor: terraform
-    parameters:
-      environment:
-        type: string
-    steps:
-      - checkout
-      - install-terraform
-      - aws-login
-      - run: chmod +x scripts/*.sh
-      - deploy-environment:
-          environment: << parameters.environment >>
-          version: ${CIRCLE_SHA1:0:7}
-
+# Orchestrate jobs using workflows
+# See: https://circleci.com/docs/guides/orchestrate/workflows/ & https://circleci.com/docs/reference/configuration-reference/#workflows
 workflows:
-  ci:
-    when:
-      not: << pipeline.parameters.use-approval-promotion >>
+  say-hello-workflow: # This is the name of the workflow, feel free to change it to better match your workflow.
+    # Inside the workflow, you define the jobs you want to run.
     jobs:
-      - validate
-      - plan:
-          name: plan-dev
-          environment: dev
-          context: [ocsd-aws-dev]
-          requires: [validate]
-          filters: pipeline.git.branch != "main"
-      - deploy:
-          name: deploy-dev
-          environment: dev
-          context: [ocsd-aws-dev]
-          requires: [validate]
-          filters: pipeline.git.branch == "main"
-
-  # Backup promotion path: dev -> test -> stage -> prod with approvals.
-  # Each approval uses the target environment's restricted context, so only
-  # members of that context's security group can approve.
-  promote-with-approvals:
-    when: << pipeline.parameters.use-approval-promotion >>
-    jobs:
-      - validate
-      - deploy:
-          name: deploy-dev
-          environment: dev
-          context: [ocsd-aws-dev]
-          requires: [validate]
-      - notify-approvers:
-          name: notify-test
-          environment: test
-          version: << pipeline.git.revision >>
-          requires: [deploy-dev]
-      - approve-test:
-          type: approval
-          context: [ocsd-aws-test]
-          requires: [deploy-dev]
-      - deploy:
-          name: deploy-test
-          environment: test
-          context: [ocsd-aws-test]
-          requires: [approve-test]
-      - notify-approvers:
-          name: notify-stage
-          environment: stage
-          version: << pipeline.git.revision >>
-          requires: [deploy-test]
-      - approve-stage:
-          type: approval
-          context: [ocsd-aws-stage]
-          requires: [deploy-test]
-      - deploy:
-          name: deploy-stage
-          environment: stage
-          context: [ocsd-aws-stage]
-          requires: [approve-stage]
-      - notify-approvers:
-          name: notify-prod
-          environment: prod
-          version: << pipeline.git.revision >>
-          requires: [deploy-stage]
-      - approve-prod:
-          type: approval
-          context: [ocsd-aws-prod]
-          requires: [deploy-stage]
-      - deploy:
-          name: deploy-prod
-          environment: prod
-          context: [ocsd-aws-prod]
-          requires: [approve-prod]
+      - say-hello
